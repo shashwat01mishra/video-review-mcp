@@ -1,0 +1,7 @@
+# Verified installed and importable on 2026-09-09 (Python 3.12).
+# mcp 2.x is required: FastMCP was renamed MCPServer, so mcp<2 will not run
+# this code, and any tutorial written before Aug 2026 targets the old API.
+mcp[cli]>=2.0.0
+google-genai>=2.0.0
+requests>=2.31.0
+python-dotenv>=1.0.0

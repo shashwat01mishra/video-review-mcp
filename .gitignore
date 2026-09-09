@@ -1,0 +1,6 @@
+venv/
+.env
+__pycache__/
+*.pyc
+out_document.md
+out_records.yaml

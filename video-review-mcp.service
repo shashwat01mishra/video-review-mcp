@@ -1,0 +1,18 @@
+[Unit]
+Description=Video Review MCP Server (Gemini-backed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust User/WorkingDirectory to match your actual account and where you
+# clone this on archdell.
+User=CHANGE_ME
+WorkingDirectory=/home/CHANGE_ME/video-review-mcp
+EnvironmentFile=/home/CHANGE_ME/video-review-mcp/.env
+ExecStart=/home/CHANGE_ME/video-review-mcp/venv/bin/python server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

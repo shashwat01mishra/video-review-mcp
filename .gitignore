@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 out_*.md
 out_*.yaml
+.embed_cache.json
+.answer_cache.json

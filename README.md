@@ -41,14 +41,18 @@ which reads well whole, or `records`, whose units survive being retrieved
 alone. The answer turned out to be neither, and the reasoning is worth more
 than the conclusion.
 
-**Records units do survive retrieval, and document rows do not.** This is the
-one result that held up. A row from the document timeline reads
-`Resources represent data or state entities (e.g. text documents, database
-rows, images)` — retrieved alone, *resources of what?* Nothing in the row
-says MCP. The corresponding unit says `Resources in Model Context Protocol
-(MCP) represent...`. That difference is structural, follows directly from the
-no-pronouns and context-line rules, and no amount of run-to-run noise
-threatens it.
+**Record units read better alone than document rows do.** A row from the
+document timeline reads `Resources represent data or state entities (e.g.
+text documents, database rows, images)` — read alone, *resources of what?*
+Nothing in the row says MCP. The corresponding unit says `Resources in Model
+Context Protocol (MCP) represent...`. That difference is structural and
+follows directly from the no-pronouns and context-line rules.
+
+**But that advantage did not show up in the first actual retrieval test, and
+it is not currently evidence of anything.** See the retrieval test section
+below. The difference above is an observation about reading, made by the same
+person who wrote the schema; it is not a measurement, and the README used to
+call it "the one result that held up," which overstated it.
 
 **But asking Gemini for records directly is unstable.** Four record-shaped
 prompt variants, same seven-minute video, produced **8, 19, 28 and 13 units**.
@@ -82,6 +86,68 @@ screen. The informative quantity was always on-screen-**and-not**-spoken. In
 the pipeline that is a lookup rather than a judgement: the timeline carries
 its own channel column, and anything under `<visual_notes>` is screen-only by
 construction of the section.
+
+## The retrieval test, and why it proved nothing yet
+
+`evaluate.py` asks twelve questions with deterministic substring grading, four
+of them answerable only from on-screen content. It measures two things
+separately: **coverage** (is the answer anywhere in this corpus) and
+**retrieval** (does a top-k lookup surface it). Results on the reference
+video:
+
+| budget      | document | records |
+| ----------- | -------- | ------- |
+| top-3       | 12/12    | 12/12   |
+| top-1       | 11/12    | 11/12   |
+| 300 chars   | 11/12    | 11/12   |
+| 900 chars   | 12/12    | 11/12   |
+
+No advantage to records at any budget, and the document wins at the largest
+one. Their failures do not even overlap — the document misses the diagram
+labels, records misses the multi-tool example.
+
+**Do not read that as records losing.** The test cannot detect the property
+records were built for, for two structural reasons:
+
+1. **The question supplies the missing context.** The case against the
+   document row was that nothing in it says MCP. But the query is "What do
+   Resources represent *in MCP*?" — the disambiguation the chunk lacks arrives
+   with the question. In question-answering, the chunk never actually stands
+   alone.
+
+2. **The corpus is one video.** `Resources` cannot collide with anything
+   because there is nothing else in the corpus. Self-containment exists to
+   prevent *cross-source* confusion, and a single-source corpus structurally
+   cannot exhibit that failure.
+
+The discriminating experiment is a **second video from a vocabulary-sharing
+domain** — Kubernetes, REST API design, anything using *Resources*, *Client*,
+*Server*, *Context*. Then the document chunk that never says MCP has real
+competition and the record unit that names MCP in every statement does not.
+Two calls. Until someone runs it, the isolation claim is untested rather than
+supported.
+
+## Free-tier quotas, which bind harder than anything else here
+
+Measured 2026-09-10 on the free tier:
+
+- **`generate_content`: 20 requests per day, per model.** This is the real
+  constraint on the project. A full `--answer` evaluation needs 24 and
+  therefore cannot complete in one day.
+- **`embed_content`: 100 items per minute.** One evaluation run embeds ~63.
+
+Both caches (`.embed_cache.json`, `.answer_cache.json`) exist because of
+those numbers, not for speed. Embeddings cached means varying top-k is free.
+Answers cached means a run that dies at call 20 keeps its 20 and resumes
+tomorrow instead of restarting.
+
+A per-day quota does not recover by waiting, so `evaluate.py` raises
+`DailyQuotaExhausted` immediately on it rather than retrying, and reports the
+retrieval numbers regardless — those come from cached embeddings and are
+unaffected.
+
+Budget generation calls deliberately. Roughly a dozen went on prompt
+iterations here before anyone noticed there were only twenty.
 
 ## What did not survive, and should not be re-derived
 

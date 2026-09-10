@@ -1,13 +1,20 @@
 """
 video-review-mcp
 =================
-An MCP server exposing one tool, `review_video`, that hands a video (local
-file, YouTube URL, or generic public URL) to Gemini's native video
-understanding and returns structured notes.
+An MCP server exposing two tools that run in sequence:
 
-Two output schemas, selected per call — see schemas.py for the reasoning:
-    "document"  a readable reference doc; best read whole
-    "records"   self-contained YAML units; best chunked and retrieved
+    review_video(source, ...)     -> a structured reference document
+    convert_to_records(document)  -> self-contained YAML units for retrieval
+
+They are deliberately NOT one tool. The video call is expensive and its
+output varies run to run; the conversion is a cheap text-only call. Folding
+them into a single tool would re-run the video call on every conversion,
+which is exactly the cost the split exists to avoid. See schemas.py for how
+that conclusion was reached.
+
+`records` and `records_v2` remain in schemas.py as the experimental record
+but are not reachable from either tool: they lost to the pipeline on every
+measure taken, and nobody should be able to select them by accident.
 
 Run standalone for local testing:
     python server.py
@@ -29,8 +36,10 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from mcp.server import MCPServer
+import yaml
 
-from schemas import SCHEMAS
+from postprocess import dump, normalise, parse_stream
+from schemas import SCHEMA_DOC_TO_RECORDS, SCHEMA_DOCUMENT
 
 load_dotenv()
 
@@ -119,21 +128,23 @@ def _build_video_part(source: str, high_motion: bool):
 @mcp.tool()
 def review_video(
     source: str,
-    schema: str = "document",
     high_motion: bool = False,
     focus: str = "",
 ) -> str:
-    """Analyze a video using Gemini's native video understanding and return
-    structured notes.
+    """Analyze a video using Gemini's native video understanding and return a
+    structured reference document.
+
+    This is the expensive call — it uploads or streams the video. Run it once
+    per video. To turn the result into retrievable chunks, pass the returned
+    document to `convert_to_records`; do NOT call this tool again for that.
+
+    The returned document contains a summary, a timestamped table of claims
+    with a channel column marking what was spoken versus shown on screen,
+    notes on screen-only content, notes on the narration, and open questions.
 
     Args:
         source: Local filesystem path, a YouTube URL, or a direct public
             video URL.
-        schema: "document" (default) returns a readable reference document —
-            summary, timestamped claim table, visual/spoken notes. Best when
-            the whole thing will be read at once. "records" returns a stream
-            of self-contained YAML units separated by `---`, each readable
-            alone. Best when the output will be chunked and retrieved.
         high_motion: Set True for fast-cut/high-motion content (UI demos,
             edited clips) to request denser frame sampling than Gemini's
             ~1fps default. Leave False for lectures/talks/slow content.
@@ -141,20 +152,61 @@ def review_video(
             e.g. "extract every formula shown on screen". Leave blank for a
             general-purpose review.
     """
-    if schema not in SCHEMAS:
-        raise ValueError(
-            f"unknown schema {schema!r}; expected one of {sorted(SCHEMAS)}"
-        )
-
     video_part = _build_video_part(source, high_motion)
     focus_line = f"\nAdditional focus for this review: {focus}\n" if focus else ""
-    prompt = SCHEMAS[schema].format(focus_line=focus_line)
+    prompt = SCHEMA_DOCUMENT.format(focus_line=focus_line)
 
     response = client.models.generate_content(
         model=GEMINI_MODEL,
         contents=types.Content(parts=[video_part, types.Part(text=prompt)]),
     )
     return response.text
+
+
+@mcp.tool()
+def convert_to_records(document: str) -> str:
+    """Convert a document from `review_video` into self-contained knowledge
+    units for a retrieval system, as a stream of YAML documents separated by
+    `---`.
+
+    Each unit is written to be read ALONE: it names its own subject instead of
+    using pronouns, and carries a `context` line that is deliberately
+    redundant with its neighbours, because at retrieval time the neighbours
+    are gone. Use this when the output will be embedded, chunked, or fetched a
+    piece at a time. If the document is going to be read start to finish
+    instead, it is already the better format and needs no conversion.
+
+    No video is uploaded, so this is cheap relative to `review_video` and safe
+    to re-run on the same document.
+
+    Args:
+        document: The full text returned by `review_video`. Pass it verbatim;
+            the conversion reads its section headings and the channel column
+            to decide what becomes a unit and which channel carried it.
+    """
+    prompt = SCHEMA_DOC_TO_RECORDS.format(document=document)
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=types.Content(parts=[types.Part(text=prompt)]),
+    )
+    raw = response.text
+
+    # Same guard as the CLI path: a paid-for response is never discarded.
+    # Gemini wraps this output in a ```yaml fence often enough that
+    # parse_stream tolerates it, but if it is unparseable for some other
+    # reason the caller gets the raw text and an explanation, not an
+    # exception and nothing.
+    try:
+        units = parse_stream(raw)
+    except yaml.YAMLError as exc:
+        return (
+            f"# WARNING: this output did not parse as YAML ({exc}).\n"
+            f"# Returned exactly as Gemini produced it: no duplicate merging,\n"
+            f"# no timestamp sort, no id renumbering was applied.\n\n{raw}"
+        )
+
+    units, _ = normalise(units)
+    return dump(units)
 
 
 if __name__ == "__main__":

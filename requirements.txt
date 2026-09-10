@@ -5,3 +5,7 @@ mcp[cli]>=2.0.0
 google-genai>=2.0.0
 requests>=2.31.0
 python-dotenv>=1.0.0
+
+# added 2026-09-10: records output is a YAML stream, so the pipeline needs
+# to parse it to dedupe and sort. Parsing doubles as a validity check.
+PyYAML>=6.0

@@ -1,91 +1,194 @@
 # video-review-mcp
 
-MCP server, one tool: `review_video`. Feeds a video (local file, YouTube URL,
-or generic public URL) to Gemini's native video understanding and returns a
-structured markdown review — not a summary, a document built for a model to
-read without re-inferring structure from prose.
+An MCP server that feeds a video (local file, YouTube URL, or generic public
+URL) to Gemini's native video understanding and returns notes built for a
+model to read — not a summary a human skims.
 
-## The three files
+Two tools, run in sequence:
 
 ```
-schemas.py   the product      — two prompts. This is the actual work.
-server.py    the delivery     — plumbing that gets a video to Gemini.
-compare.py   the experiment   — runs both schemas, no MCP.
+review_video(source, high_motion, focus)  ->  a reference document   (expensive, run once)
+convert_to_records(document)              ->  YAML retrieval units   (cheap, re-run freely)
 ```
 
-`schemas.py` is imported, never run. `server.py` runs as a service.
-`compare.py` runs once, manually — and it is what you should run first.
+## The files
+
+```
+schemas.py      the product      — the prompts. This is the actual work.
+server.py       the delivery     — MCP plumbing; two tools, no schema switch.
+postprocess.py  the cleanup      — parse, dedupe, sort, renumber, check anchors.
+compare.py      the experiment   — runs schemas against a video, no MCP.
+```
+
+## Why two tools instead of one
+
+The obvious design is one tool with a `schema` argument. It was built that
+way first, and the argument was removed.
+
+A single call that produced records directly meant every attempt at a better
+record format cost a video call. Those calls are the expensive, slow, and by
+far the noisiest part of the system. Splitting the stages means the video is
+watched once and the record format can be re-derived from the resulting text
+as often as you like, for a fraction of the cost.
+
+**Do not re-merge them into a `schema="pipeline"` option.** That reintroduces
+exactly the cost the split exists to remove.
+
+## What the experiment actually found
+
+The original open question was which of two schemas to ship: `document`,
+which reads well whole, or `records`, whose units survive being retrieved
+alone. The answer turned out to be neither, and the reasoning is worth more
+than the conclusion.
+
+**Records units do survive retrieval, and document rows do not.** This is the
+one result that held up. A row from the document timeline reads
+`Resources represent data or state entities (e.g. text documents, database
+rows, images)` — retrieved alone, *resources of what?* Nothing in the row
+says MCP. The corresponding unit says `Resources in Model Context Protocol
+(MCP) represent...`. That difference is structural, follows directly from the
+no-pronouns and context-line rules, and no amount of run-to-run noise
+threatens it.
+
+**But asking Gemini for records directly is unstable.** Four record-shaped
+prompt variants, same seven-minute video, produced **8, 19, 28 and 13 units**.
+The four labels on the architecture diagram — the highest-value content in
+the whole video, because they exist only on screen and a transcript could
+never recover them — appeared in **one of those four runs**. The document
+schema captured all four.
+
+The likely mechanism: prose has no cardinality. `<visual_notes>` is written
+until it is done. Records force N discrete decisions — is this a unit, does
+it clear the bar, was it already covered — each one a coin flip with an
+invisible bias. Enumeration is where the variance lives, and no wording fixes
+that, because it is inherent to asking a sampling process for enumerated
+output.
+
+**So the enumeration moved off the video call.** `review_video` writes prose.
+`convert_to_records` turns that prose into units in a second, text-only call.
+The result has the document's coverage (4/4 on the diagram labels) and the
+records' isolation, which neither schema reached alone.
+
+This does not abandon the original premise that boundaries should be set by
+the system that watched the video. The document's timeline is already one
+claim per row, and those rows were written while watching. The conversion
+inherits those boundaries and adds self-containment; it never re-cuts them
+with a similarity metric.
+
+It also dissolves the channel problem. Asking a model per-unit whether
+something was on screen produced `true` on 12 of 13 units — near useless, and
+not because the model was lazy: in a slide deck nearly everything *is* on
+screen. The informative quantity was always on-screen-**and-not**-spoken. In
+the pipeline that is a lookup rather than a judgement: the timeline carries
+its own channel column, and anything under `<visual_notes>` is screen-only by
+construction of the section.
+
+## What did not survive, and should not be re-derived
+
+Recorded so nobody repeats these at five video calls apiece:
+
+- **Most single-run causal claims did not hold.** Unit counts moved
+  8 -> 19 -> 28 -> 13 across prompt variants. That spread is larger than any
+  effect claimed from comparing two runs. One change is better supported than
+  the rest: the prompt said `no preamble, no summary, no conclusion`, meant as
+  a formatting rule, and the model applied it to *content* — dropping the
+  video's closing analogy. Removing that phrasing made the missing item
+  appear, as predicted in advance. Prediction plus mechanism, still n=1.
+
+- **The document schema's stability is a prediction, not a measurement.** It
+  ran successfully exactly once. The cardinality argument above is a reason to
+  expect stability, not evidence of it. Measuring it is now cheap, and nobody
+  has done it.
+
+- **Anchors are a regression check, never a ranking metric.** `postprocess.py`
+  holds a list of items known to be in the reference video. It exists to catch
+  content vanishing silently — it caught a run that traded the diagram labels
+  for a closing screen while the unit count went *up*. Using it to pick a
+  winner quietly turns coverage into the objective, and coverage is not why
+  this format was chosen. Isolation is.
+
+- **Unit counts hide swaps.** Validate on set membership, not cardinality.
 
 ## Design choices worth knowing before you touch the code
 
-**Two schemas, because the right one isn't known yet.** `document` produces a
-readable reference doc; `records` produces a stream of self-contained YAML
-units separated by `---`. The single structural difference: in `document`,
-Gemini writes prose and a chunker cuts it later; in `records`, Gemini emits
-the units directly, so the boundary decision is made by the system that
-actually watched the video rather than by a similarity metric applied
-afterward. Everything else in `records` — the redundant `context` line, the
-no-pronouns rule, one-claim-per-unit — follows from the premise that each
-unit will be read alone.
-
-`document` reads better top to bottom. `records` survives retrieval. Run
-both on one video and judge by pulling a unit from the middle of each and
-reading it in isolation — not by which reads nicer whole.
-
-**Legacy `generate_content` API, not the Interactions API.** `generate_content`
+**Legacy `generate_content`, not the Interactions API.** `generate_content`
 exposes `video_metadata` (frame-rate and clip control on the video input),
-which is the knob `high_motion` uses to fight Gemini's default ~1fps
-sampling on fast-cut content. Confirm whether the Interactions API has since
-gained that field before migrating; if it has, it's a straightforward swap
-in `_build_video_part`.
+which is the knob `high_motion` uses to fight Gemini's default ~1fps sampling
+on fast-cut content. Confirm whether the Interactions API has since gained
+that field before migrating; if it has, it is a straightforward swap in
+`_build_video_part`.
 
 **Three source paths, not one.** Gemini accepts a direct `file_uri` reference
-only for YouTube URLs. Everything else — local files, arbitrary public URLs
-— goes through the Files API: upload the bytes, poll until the file's state
-is `ACTIVE`, then reference the resulting URI. Generic URLs get streamed to
-a tempfile first (Gemini can't fetch them itself), then follow the same
-upload path as a local file. That asymmetry is an API constraint, not a
-design choice, and it's what forces the dispatch in `_build_video_part`.
+only for YouTube URLs. Everything else — local files, arbitrary public URLs —
+goes through the Files API: upload the bytes, poll until state is `ACTIVE`,
+then reference the resulting URI. Generic URLs are streamed to a tempfile
+first. That asymmetry is an API constraint, not a design choice.
 
-**The docstring on `review_video` is the interface, not documentation.** It's
-sent verbatim to the calling model as the tool description — it's what the
-model reads to decide whether to call the tool and with which arguments. The
-`schema` parameter description is a decision procedure written for a model,
-not an explanation written for a human. Editing that text changes the
-model's behavior.
+**The docstrings on the tools are the interface, not documentation.** They are
+sent verbatim to the calling model, which reads them to decide which tool to
+call and with what. `review_video`'s docstring tells the model to pass its
+output to `convert_to_records` rather than calling `review_video` twice.
+Editing that text changes behaviour.
 
 **`high_motion` instead of `fps`.** The caller — often a model — knows "this
 is a fast-cut screen recording" and does not know what frame rate that
 implies. Domain knowledge lives in the server; the interface exposes intent.
 
-**The server returns text and writes nothing.** No disk writes on the server
-side, no file sync back across Tailscale. Whatever calls the tool writes the
-`.md` file locally with its own tools. Kills an entire category of work —
-file transfer, path negotiation, permissions — and keeps the server
-single-purpose.
+**The server returns text and writes nothing.** Whatever calls the tools
+writes files with its own tools. Kills an entire category of work — file
+transfer, path negotiation, permissions.
+
+**Never discard a paid-for response.** Gemini wraps record output in a
+markdown code fence often enough to matter, so `parse_stream` tolerates
+fences; if parsing fails for any other reason, both the CLI and the tool
+return the raw text with an explanation rather than raising. `compare.py`
+also writes `out_*.raw.yaml` next to the cleaned output. This has already
+paid for itself once.
+
+**`records` and `records_v2` are dead but kept.** They stay in `schemas.py`
+as the experimental record — the reasoning in their comments is the point —
+but neither tool can select them.
+
+## Known gap
+
+Near-duplicate units survive. The conversion emits both *"The presenter is
+Smitha Kolan, Senior AI Engineer at Google"* and *"The presenter name and
+title shown on the lower third is ..."*; dedupe is exact-match after
+normalisation, so differently-worded pairs both survive. They then embed
+near-identically and consume two slots in a context window.
+
+The obvious fix — cosine dedupe at a high threshold, drop the shorter — is
+wrong as stated, and the reference output shows why. `u27` says Prompts are
+*"reusable templates designed to guide model behavior"*; `u28` says they are
+*"parameterized prompt templates managed on the server side"*. Those embed
+near-identically and are **not** the same fact. Dropping the shorter deletes
+"managed on the server side" permanently.
+
+So high-similarity pairs here are of two kinds: true restatements, and
+distinct facts about one subject that happen to share almost all their
+wording. Cosine tells them apart not at all. Any dedupe worth building has to
+merge the pair, or keep both — never silently drop one.
+
+Not built, because it adds an embedding dependency and a per-unit API cost for
+a problem invisible at 38 units. It compounds across a corpus, so build it
+before this is pointed at one — and build it as a merge, not a drop.
 
 ## Verification status
 
-Verified on 2026-09-09, Python 3.12, against the actually-installed packages
-(`mcp` 2.2.0, `google-genai` 2.22.0):
+Verified 2026-09-10 against live Gemini calls, Python 3.12, `mcp` 2.2.0,
+`google-genai` 2.22.0, `PyYAML` 6.0.3:
 
-- `mcp.server.MCPServer` is correct. `mcp.server.fastmcp.FastMCP` no longer
-  exists — mcp 2.x renamed it. Anything written before Aug 2026 targets the
-  old API and will not run.
-- `MCPServer.run(transport="streamable-http", host=..., port=...)` forwards
-  host/port correctly.
-- `types.VideoMetadata` fields are `fps`, `start_offset`, `end_offset`.
-- `types.FileData(file_uri=..., mime_type=...)` and `Part.video_metadata`
-  are real.
-- `review_video` registers with all four parameters, `source` required, the
-  other three defaulted; the unknown-schema guard raises.
-- Source routing (YouTube / generic URL / POSIX path / Windows path) is
-  correct on representative inputs.
+- The YouTube source path works end to end.
+- `gemini-3.7-flash` is a real model. A 503 on a first attempt is capacity,
+  not a bad name; retry it.
+- Both tools register with correct parameters; `review_video` takes `source`
+  required plus two optional, `convert_to_records` takes `document`.
+- `postprocess.py` round-trips real output: fence stripping, dedupe, sort,
+  renumbering, anchor reporting.
 
-**Not verified:** every actual Gemini call, since no API key was available.
-That includes the default model name `gemini-3.7-flash` — check
-https://ai.google.dev/gemini-api/docs/video-understanding for the current
-recommended model before trusting it.
+**Not verified:** local-file and generic-URL source paths have never been run
+against the live API — only YouTube has. `high_motion` has never been
+exercised. The systemd unit has not been deployed.
 
 ## Setup
 
@@ -97,20 +200,28 @@ cp .env.example .env
 # edit .env: paste your key from https://aistudio.google.com/apikey
 ```
 
-Run the experiment before anything else — it needs no MCP, no systemd, no
-connector config, just a key:
+`.env.example` is committed and must never hold a real key. `.env` is
+gitignored and is where the key goes.
+
+## Running the experiment
 
 ```bash
-venv/Scripts/python compare.py "https://www.youtube.com/watch?v=..."
+# stage one, from the video
+venv/Scripts/python compare.py "https://www.youtube.com/watch?v=..." --schemas document
+
+# stage two, text only
+venv/Scripts/python compare.py --convert out_document.md
+
+# regression check on any output, no API call
+venv/Scripts/python postprocess.py out_records_converted.yaml --check
 ```
 
-That writes `out_document.md` and `out_records.yaml`. Two Gemini calls.
+`--convert` costs a text-only call, so iterating on record shape is cheap.
+Outputs land in `out_*.md` / `out_*.yaml` and are gitignored.
 
-Only once you know which schema you want does `server.py` matter.
-
-```bash
-venv/Scripts/python server.py    # should bind 0.0.0.0:8765 with no errors
-```
+Judge the result by pulling a unit from the middle and reading it with
+nothing around it. Not by which reads nicer top to bottom — the document
+wins that, and it is not the question.
 
 ## Deploying on archdell
 
@@ -123,7 +234,7 @@ sudo systemctl status video-review-mcp.service
 ```
 
 Since archdell is on the Tailscale mesh, the server is reachable from any
-device on the mesh once it's running — no Funnel or public exposure needed.
+device on the mesh once running — no Funnel or public exposure needed.
 
 ## Connecting it to Claude
 
@@ -131,12 +242,10 @@ The streamable-http transport serves at **`/mcp`**, so the connector URL is
 `http://<tailscale-ip>:8765/mcp` — not the bare host:port. That trailing path
 is the most common reason a connector silently fails to handshake.
 
-DNS-rebinding protection is off by default in this configuration (the SDK
-disables it when no `transport_security` settings are passed), so a
-non-localhost `Host` header works without extra config. If you ever pass
-`TransportSecuritySettings`, you must add the Tailscale host to
-`allowed_hosts` or the connection will be rejected.
+DNS-rebinding protection is off by default here (the SDK disables it when no
+`transport_security` settings are passed), so a non-localhost `Host` header
+works without extra config. If you ever pass `TransportSecuritySettings`, add
+the Tailscale host to `allowed_hosts` or the connection is rejected.
 
-Exact steps for adding a custom connector differ per Claude surface
-(Desktop, Code, claude.ai) and that UI shifts often — check the current docs
-for "add custom MCP connector."
+Exact steps for adding a custom connector differ per Claude surface and that
+UI shifts often — check the current docs for "add custom MCP connector."
